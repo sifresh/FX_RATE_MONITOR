@@ -14,47 +14,68 @@ jobs:
     steps:
       - name: TEST BCRD - Dominican Republic
         run: |
-          curl --fail --location --max-time 60 \
+          curl --fail --location --max-time 30 \
             --output bcrd.html \
             --write-out "HTTP: %{http_code}\n" \
             "https://bancentral.gov.do/SectorExterno/HistoricoTasas"
           wc -c bcrd.html
 
-      - name: TEST BCV - SSL Diagnosis
+      - name: TEST DOLARAPI - Venezuela
         if: always()
         run: |
-          for host in www.bcv.org.ve bcv.org.ve; do
-            echo "================================="
-            echo "CERTIFICADO: $host"
+          curl --fail --silent --show-error \
+            --location --max-time 30 \
+            "https://ve.dolarapi.com/v1/dolares/oficial" \
+            --output dolarapi.json
 
-            timeout 20 openssl s_client \
-              -connect "$host:443" \
-              -servername "$host" \
-              -showcerts </dev/null 2>&1 || true
-          done
+          python -m json.tool dolarapi.json
 
-      - name: TEST BCV - Alternative Domains
+      - name: TEST BCV TODAY - Venezuela
         if: always()
         run: |
-          success=0
+          curl --fail --silent --show-error \
+            --location --max-time 30 \
+            "https://bcv.today/api/v1/rate.json" \
+            --output bcvtoday.json
 
-          for host in www.bcv.org.ve bcv.org.ve; do
-            echo "================================="
-            echo "PROBANDO: https://$host/"
+          python -m json.tool bcvtoday.json
 
-            if curl --fail --location --max-time 30 \
-              --silent --show-error \
-              --output "bcv-$host.html" \
-              --write-out "HTTP: %{http_code}\nURL: %{url_effective}\n" \
-              "https://$host/"; then
-              echo "RESULTADO: OK"
-              wc -c "bcv-$host.html"
-              success=1
-            else
-              echo "RESULTADO: ERROR"
-            fi
-          done
+      - name: CROSS VALIDATION - Venezuela
+        if: always()
+        run: |
+          python - <<'PY'
+          import json
+          from decimal import Decimal
 
-          if [ "$success" -eq 0 ]; then
-            exit 1
-          fi
+          with open("dolarapi.json") as f:
+              a = json.load(f, parse_float=Decimal)
+
+          with open("bcvtoday.json") as f:
+              b = json.load(f, parse_float=Decimal)
+
+          tasa_a = Decimal(str(a["promedio"]))
+          tasa_b = Decimal(str(b["USD"]))
+
+          fecha_a = a["fechaActualizacion"][:10]
+          fecha_b = b["effective_date"]
+
+          diferencia = abs(tasa_a - tasa_b)
+
+          print("DOLARAPI:", tasa_a)
+          print("FECHA DOLARAPI:", fecha_a)
+          print("BCV TODAY:", tasa_b)
+          print("VIGENCIA BCV TODAY:", fecha_b)
+          print("DIFERENCIA:", diferencia)
+
+          if not all(t.is_finite() and t > 0
+                     for t in (tasa_a, tasa_b)):
+              raise SystemExit("ERROR: TASA INVALIDA")
+
+          if fecha_a != fecha_b:
+              raise SystemExit("ERROR: FECHAS DIFERENTES")
+
+          if diferencia != 0:
+              raise SystemExit("ERROR: TASAS DIFERENTES")
+
+          print("RESULTADO: COINCIDENCIA EXITOSA")
+          PY
