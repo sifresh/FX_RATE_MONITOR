@@ -14,19 +14,47 @@ jobs:
     steps:
       - name: TEST BCRD - Dominican Republic
         run: |
-          echo "Consultando BCRD..."
           curl --fail --location --max-time 60 \
             --output bcrd.html \
             --write-out "HTTP: %{http_code}\n" \
             "https://bancentral.gov.do/SectorExterno/HistoricoTasas"
           wc -c bcrd.html
 
-      - name: TEST BCV - Venezuela
+      - name: TEST BCV - SSL Diagnosis
         if: always()
         run: |
-          echo "Consultando BCV..."
-          curl --fail --location --max-time 60 \
-            --output bcv.html \
-            --write-out "HTTP: %{http_code}\n" \
-            "https://www.bcv.org.ve/"
-          wc -c bcv.html
+          for host in www.bcv.org.ve bcv.org.ve; do
+            echo "================================="
+            echo "CERTIFICADO: $host"
+
+            timeout 20 openssl s_client \
+              -connect "$host:443" \
+              -servername "$host" \
+              -showcerts </dev/null 2>&1 || true
+          done
+
+      - name: TEST BCV - Alternative Domains
+        if: always()
+        run: |
+          success=0
+
+          for host in www.bcv.org.ve bcv.org.ve; do
+            echo "================================="
+            echo "PROBANDO: https://$host/"
+
+            if curl --fail --location --max-time 30 \
+              --silent --show-error \
+              --output "bcv-$host.html" \
+              --write-out "HTTP: %{http_code}\nURL: %{url_effective}\n" \
+              "https://$host/"; then
+              echo "RESULTADO: OK"
+              wc -c "bcv-$host.html"
+              success=1
+            else
+              echo "RESULTADO: ERROR"
+            fi
+          done
+
+          if [ "$success" -eq 0 ]; then
+            exit 1
+          fi
