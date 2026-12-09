@@ -1,0 +1,85 @@
+name: TEST_BCRD_DATA
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test-bcrd:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+
+    steps:
+      - name: DOWNLOAD BCRD
+        run: |
+          curl --fail --location --max-time 30 \
+            --silent --show-error \
+            --output bcrd.html \
+            --write-out "HTTP: %{http_code}\nURL: %{url_effective}\nTYPE: %{content_type}\n" \
+            "https://bancentral.gov.do/SectorExterno/HistoricoTasas"
+
+          wc -c bcrd.html
+
+      - name: INSTALL DEPENDENCIES
+        run: |
+          python -m pip install beautifulsoup4
+
+      - name: ANALYZE BCRD DATA
+        run: |
+          python - <<'PY'
+          from bs4 import BeautifulSoup
+          import re
+
+          with open("bcrd.html", encoding="utf-8") as f:
+              soup = BeautifulSoup(f, "html.parser")
+
+          print("=== PAGE TITLE ===")
+          print(soup.title.get_text(strip=True)
+                if soup.title else "SIN TITULO")
+
+          print("\n=== TABLES ===")
+          tables = soup.find_all("table")
+          print("TOTAL TABLES:", len(tables))
+
+          for i, table in enumerate(tables, 1):
+              print(f"\nTABLE {i}")
+              for row in table.find_all("tr")[:5]:
+                  print(row.get_text(" | ", strip=True))
+
+          print("\n=== DATA LINKS ===")
+          for link in soup.find_all("a", href=True):
+              href = link["href"]
+              label = link.get_text(" ", strip=True)
+
+              if re.search(
+                  r"tasa|histor|cambio|excel|xlsx|xls|csv|dolar",
+                  href + " " + label,
+                  re.I
+              ):
+                  print(label, "=>", href)
+
+          print("\n=== SCRIPTS ===")
+          for script in soup.find_all("script", src=True):
+              print(script["src"])
+
+          print("\n=== FORMS ===")
+          for form in soup.find_all("form"):
+              print("ACTION:", form.get("action"))
+              print("METHOD:", form.get("method"))
+
+          print("\n=== INLINE DATA REFERENCES ===")
+          for script in soup.find_all("script"):
+              content = script.get_text()
+              for match in re.finditer(
+                  r"ajax|fetch\(|HistoricoTasas|\.asmx|\.ashx|/api/",
+                  content,
+                  re.I
+              ):
+                  start = max(0, match.start() - 80)
+                  end = match.end() + 120
+                  print(content[start:end])
+
+          print("\nDIAGNOSTICO COMPLETADO")
+          PY
