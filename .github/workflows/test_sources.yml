@@ -1,0 +1,32 @@
+name: TEST_FX_SOURCES
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test-sources:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+
+    steps:
+      - name: TEST BCRD - Dominican Republic
+        run: |
+          echo "Consultando BCRD..."
+          curl --fail --location --max-time 60 \
+            --output bcrd.html \
+            --write-out "HTTP: %{http_code}\n" \
+            "https://bancentral.gov.do/SectorExterno/HistoricoTasas"
+          wc -c bcrd.html
+
+      - name: TEST BCV - Venezuela
+        if: always()
+        run: |
+          echo "Consultando BCV..."
+          curl --fail --location --max-time 60 \
+            --output bcv.html \
+            --write-out "HTTP: %{http_code}\n" \
+            "https://www.bcv.org.ve/"
+          wc -c bcv.html
