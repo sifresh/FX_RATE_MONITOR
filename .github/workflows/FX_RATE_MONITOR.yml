@@ -1,0 +1,502 @@
+name: FX_RATE_MONITOR
+
+on:
+  workflow_dispatch:
+    inputs:
+      modo:
+        description: Fuentes a consultar
+        required: true
+        default: TODAS
+        type: choice
+        options:
+          - TODAS
+          - OFICIALES
+          - BINANCE
+  schedule:
+    - cron: '17 * * * *'   # Binance cada hora (UTC)
+    - cron: '37 22 * * *'  # Oficiales 18:37 RD/VE (UTC-4)
+
+permissions:
+  contents: write
+
+concurrency:
+  group: fx-rate-monitor-main
+  cancel-in-progress: false
+
+jobs:
+  capture:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - name: CHECKOUT MAIN
+        uses: actions/checkout@v4
+        with:
+          ref: main
+
+      - name: EXTRACT AND CONSOLIDATE FX RATES
+        id: capture
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          EVENT_SCHEDULE: ${{ github.event.schedule }}
+          MANUAL_MODE: ${{ inputs.modo }}
+        run: |
+          python - <<'PY'
+          import csv
+          import json
+          import os
+          import tempfile
+          import unicodedata
+          import http.cookiejar
+          import urllib.request
+          from decimal import Decimal
+          from statistics import median
+          from urllib.request import Request, urlopen
+          from datetime import date, datetime, timezone, timedelta
+          from pathlib import Path
+
+          VERSION = '1.0'
+          URL = 'https://p2p.binance.com/bapi/c2c/v2/friendly/c2c/adv/search'
+          CONFIG = [('DOP', 5000, 'BancoPopular', ('Banco Popular', 'BancoPopular')),
+                    ('VES', 100000, 'Mercantil', ('Mercantil', 'Banco Mercantil'))]
+          ROWS = 20
+          MAX_BANK_PAGES = 3
+          SAMPLE = 5
+          MIN_ORDERS = 100
+          MIN_RATE = Decimal('0.95')
+          LOCAL = timezone(timedelta(hours=-4))
+          DATA = Path('data')
+          HISTORY = DATA / 'HISTORICO_TASAS_CAMBIARIAS.csv'
+          CONTROL = DATA / 'CONTROL_EJECUCIONES.csv'
+          HISTORY_FIELDS = ['ID_REGISTRO', 'SERIE', 'FUENTE', 'MERCADO', 'BANCO',
+                            'MONEDA_BASE', 'MONEDA_COTIZADA', 'OPERACION', 'TASA',
+                            'FECHA_VIGENCIA', 'FECHA_CAPTURA_LOCAL', 'CAPTURA_UTC',
+                            'CAPTURA_LOCAL', 'HORA_UTC', 'MONTO_REFERENCIA_FIAT',
+                            'OFERTAS_RECIBIDAS', 'OFERTAS_ELEGIBLES', 'MUESTRA',
+                            'PRECIO_MIN_MUESTRA', 'PRECIO_MAX_MUESTRA',
+                            'ESTADO_VALIDACION', 'REVISION', 'RUN_ID', 'RUN_ATTEMPT',
+                            'VERSION']
+          CONTROL_FIELDS = ['RUN_ID', 'RUN_ATTEMPT', 'CAPTURA_UTC', 'CAPTURA_LOCAL',
+                            'MODO', 'SERIE', 'FUENTE', 'ESTADO', 'ACCION_HISTORICO',
+                            'TASA', 'FECHA_VIGENCIA', 'OFERTAS_RECIBIDAS',
+                            'OFERTAS_ELEGIBLES', 'DETALLE', 'VERSION']
+
+
+          def number(value):
+              result = Decimal(str(value))
+              if not result.is_finite():
+                  raise ValueError('Non-finite number')
+              return result
+
+
+          def normalize(value):
+              return ''.join(c for c in unicodedata.normalize('NFKD', str(value).lower())
+                             if c.isalnum() and not unicodedata.combining(c))
+
+
+          def fetch(fiat, side, amount, page=1, pay_types=()):
+              payload = {'asset': 'USDT', 'fiat': fiat, 'tradeType': side,
+                         'page': page, 'rows': ROWS, 'payTypes': list(pay_types),
+                         'transAmount': str(amount)}
+              request = Request(URL, data=json.dumps(payload).encode(),
+                                headers={'Content-Type': 'application/json',
+                                         'Accept': 'application/json'}, method='POST')
+              with urlopen(request, timeout=15) as response:
+                  print('HTTP:', response.status, '| PAGINA:', page,
+                        '| FILTRO:', ','.join(pay_types) or 'GENERAL')
+                  data = json.load(response)
+              if data.get('success') is False or str(data.get('code', '000000')) != '000000':
+                  raise RuntimeError('API code: ' + str(data.get('code')))
+              if not isinstance(data.get('data'), list):
+                  raise RuntimeError('API response has no offer list')
+              return data['data']
+
+
+          def method_names(adv):
+              return {str(m[k]) for m in (adv.get('tradeMethods') or [])
+                      for k in ('tradeMethodName', 'tradeMethodShortName', 'identifier')
+                      if m.get(k)}
+
+
+          def evaluate(offers, amount, aliases=()):
+              eligible, methods, seen = [], set(), set()
+              target = {normalize(x) for x in aliases}
+              rejected = dict(BANCO=0, PRECIO_LIMITES=0, REPUTACION=0,
+                              LIQUIDEZ=0, DUPLICADO=0, DATOS_INVALIDOS=0)
+              for item in offers:
+                  try:
+                      adv, merchant = item['adv'], item['advertiser']
+                      names = method_names(adv)
+                      methods.update(names)
+                      if target and not target.intersection(normalize(n) for n in names):
+                          rejected['BANCO'] += 1
+                          continue
+                      price = number(adv['price'])
+                      low = number(adv['minSingleTransAmount'])
+                      high = number(adv['maxSingleTransAmount'])
+                      if adv.get('dynamicMaxSingleTransAmount') is not None:
+                          high = min(high, number(adv['dynamicMaxSingleTransAmount']))
+                      if not (price > 0 and low <= amount <= high):
+                          rejected['PRECIO_LIMITES'] += 1
+                          continue
+                      rate = number(merchant['monthFinishRate'])
+                      if rate > 1:
+                          rate /= 100
+                      if not (MIN_RATE <= rate <= 1 and number(merchant['monthOrderCount']) >= MIN_ORDERS):
+                          rejected['REPUTACION'] += 1
+                          continue
+                      if adv.get('surplusAmount') is not None and number(adv['surplusAmount']) * price < amount:
+                          rejected['LIQUIDEZ'] += 1
+                          continue
+                      ad_id = str(adv['advNo'] or '')
+                      if not ad_id:
+                          raise ValueError('Missing ad ID')
+                      if ad_id in seen:
+                          rejected['DUPLICADO'] += 1
+                          continue
+                      seen.add(ad_id)
+                      eligible.append(price)
+                  except (KeyError, ValueError, ArithmeticError, TypeError, AttributeError):
+                      rejected['DATOS_INVALIDOS'] += 1
+              return eligible, methods, rejected
+
+
+          def collect_bank(fiat, side, amount, pay_type):
+              offers, seen = [], set()
+              for page in range(1, MAX_BANK_PAGES + 1):
+                  batch = fetch(fiat, side, amount, page, (pay_type,))
+                  print('OFERTAS PAGINA:', len(batch))
+                  offers.extend(batch)
+                  ids = {str(item.get('adv', {}).get('advNo')) for item in batch
+                         if isinstance(item, dict) and isinstance(item.get('adv'), dict)
+                         and item['adv'].get('advNo')}
+                  new_ids = ids - seen
+                  seen.update(ids)
+                  if len(batch) < ROWS or not new_ids:
+                      break
+              return offers
+
+
+          def positive(value):
+              n = number(value)
+              if n <= 0:
+                  raise ValueError('Tasa no positiva')
+              return n
+
+
+          def effective_date(value):
+              return date.fromisoformat(str(value)[:10]).isoformat()
+
+
+          def get_json(url):
+              request = Request(url, headers={'User-Agent': 'FX_RATE_MONITOR/1.0',
+                                              'Accept': 'application/json'})
+              with urlopen(request, timeout=30) as response:
+                  return json.loads(response.read().decode('utf-8-sig'), parse_float=Decimal)
+
+
+          def get_bcrd():
+              base = 'https://bancentral.gov.do'
+              page = base + '/SectorExterno/HistoricoTasas'
+              api = base + '/Home/GetActualExchangeRate'
+              cookies = http.cookiejar.CookieJar()
+              session = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(cookies))
+              headers = {'User-Agent': 'FX_RATE_MONITOR/1.0', 'Accept': '*/*',
+                         'Accept-Language': 'es-ES,es;q=0.9'}
+              with session.open(Request(page, headers=headers, method='GET'), timeout=30) as response:
+                  print('BCRD SESION:', response.status, '| BYTES:', len(response.read()))
+              print('BCRD COOKIES:', len(cookies))
+              post_headers = {**headers, 'Content-Type': 'application/x-www-form-urlencoded',
+                              'Origin': base, 'Referer': page, 'X-Requested-With': 'XMLHttpRequest'}
+              with session.open(Request(api, data=b'', headers=post_headers, method='POST'), timeout=30) as response:
+                  raw = response.read()
+                  print('BCRD POST:', response.status, '| BYTES:', len(raw))
+              if not raw.strip():
+                  raise RuntimeError('BCRD devolvio una respuesta vacia')
+              payload = json.loads(raw.decode('utf-8-sig'), parse_float=Decimal)
+              if payload.get('success') is not True:
+                  raise RuntimeError('BCRD no confirmo consulta exitosa')
+              result = payload['result']
+              compra = positive(result['actualPurchaseValue'])
+              venta = positive(result['actualSellingValue'])
+              fecha = effective_date(result['date'])
+              if venta < compra:
+                  raise ValueError('BCRD: venta inferior a compra')
+              return compra, venta, fecha
+
+
+          def get_bcv_usd(a, b):
+              tasa_a = positive(a['promedio'])
+              tasa_b = positive(b['USD'])
+              fecha_a = effective_date(a['fechaActualizacion'])
+              fecha_b = effective_date(b['effective_date'])
+              if fecha_a != fecha_b:
+                  raise ValueError(f'BCV: fechas diferentes {fecha_a} vs {fecha_b}')
+              if tasa_a != tasa_b:
+                  raise ValueError(f'BCV: tasas diferentes {tasa_a} vs {tasa_b}')
+              return tasa_b, fecha_b
+
+
+          def fmt(n):
+              return format(n, 'f')
+
+
+          def safe_detail(value):
+              # No guardar contenido de respuestas, cookies ni credenciales.
+              s = ' '.join(str(value).split())[:500]
+              return "'" + s if s.startswith(('=', '+', '-', '@')) else s
+
+
+          def load_csv(path, fields):
+              if not path.exists():
+                  return []
+              with path.open(encoding='utf-8-sig', newline='') as f:
+                  reader = csv.DictReader(f)
+                  if reader.fieldnames != fields:
+                      raise RuntimeError(f'Esquema CSV inesperado: {path}')
+                  rows = list(reader)
+                  if any(None in r or any(v is None for v in r.values()) for r in rows):
+                      raise RuntimeError(f'CSV incompleto o corrupto: {path}')
+                  return rows
+
+
+          def write_csv(path, fields, rows):
+              path.parent.mkdir(parents=True, exist_ok=True)
+              with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', newline='',
+                                               dir=path.parent, delete=False) as f:
+                  temp = Path(f.name)
+                  try:
+                      writer = csv.DictWriter(f, fieldnames=fields, lineterminator='\n')
+                      writer.writeheader()
+                      writer.writerows(rows)
+                  except BaseException:
+                      temp.unlink(missing_ok=True)
+                      raise
+              try:
+                  os.replace(temp, path)
+              finally:
+                  temp.unlink(missing_ok=True)
+
+
+          def metadata(serie, source, base, quote, operation, market='OFICIAL', bank='', amount=''):
+              return dict(SERIE=serie, FUENTE=source, MERCADO=market, BANCO=bank,
+                          MONEDA_BASE=base, MONEDA_COTIZADA=quote, OPERACION=operation,
+                          MONTO_REFERENCIA_FIAT=str(amount))
+
+
+          def official_meta():
+              return [metadata('BCRD_USD_DOP_COMPRA', 'BCRD', 'USD', 'DOP', 'COMPRA'),
+                      metadata('BCRD_USD_DOP_VENTA', 'BCRD', 'USD', 'DOP', 'VENTA'),
+                      metadata('BCV_USD_VES', 'DOLARAPI+BCV_TODAY', 'USD', 'VES', 'REFERENCIA'),
+                      metadata('BCV_EUR_VES', 'BCV_TODAY', 'EUR', 'VES', 'REFERENCIA')]
+
+
+          class Capture:
+              def __init__(self, mode, now=None):
+                  self.mode = mode
+                  self.now = now or datetime.now(timezone.utc)
+                  self.utc = self.now.isoformat(timespec='seconds')
+                  self.local = self.now.astimezone(LOCAL).isoformat(timespec='seconds')
+                  self.hour = self.now.replace(minute=0, second=0, microsecond=0).isoformat(timespec='seconds')
+                  self.run_id = os.environ.get('GITHUB_RUN_ID', 'LOCAL')
+                  self.attempt = os.environ.get('GITHUB_RUN_ATTEMPT', '1')
+                  self.history = load_csv(HISTORY, HISTORY_FIELDS)
+                  self.control = load_csv(CONTROL, CONTROL_FIELDS)
+                  ids = [r['ID_REGISTRO'] for r in self.history]
+                  if len(ids) != len(set(ids)):
+                      raise RuntimeError('IDs duplicados en historico existente')
+                  self.history_initial = len(self.history)
+                  self.control_initial = len(self.control)
+                  self.control_keys = {(r['RUN_ID'], r['RUN_ATTEMPT'], r['SERIE']) for r in self.control}
+                  self.done = set()
+                  self.failed = 0
+                  self.valid = 0
+
+              def record(self, meta, rate=None, effective='', quality='', error='', stats=None):
+                  stats = stats or {}
+                  serie = meta['SERIE']
+                  if serie in self.done:
+                      raise RuntimeError('Serie repetida en una ejecucion: ' + serie)
+                  self.done.add(serie)
+                  action = 'NO_REGISTRADO'
+                  if rate is None:
+                      self.failed += 1
+                      status = 'ERROR'
+                      print('::warning::' + serie + ': ' + safe_detail(error))
+                  else:
+                      rate = positive(rate)
+                      self.valid += 1
+                      status = quality
+                      if meta['MERCADO'] == 'OFICIAL':
+                          previous = [r for r in self.history if r['SERIE'] == serie and r['FECHA_VIGENCIA'] == effective]
+                          revision = max((int(r['REVISION']) for r in previous), default=0) + 1
+                          latest = max(previous, key=lambda r: int(r['REVISION'])) if previous else None
+                          if latest and number(latest['TASA']) == rate and latest['ESTADO_VALIDACION'] == quality:
+                              action = 'YA_REGISTRADO'
+                          key = f'{serie}|{effective}|R{revision}'
+                      else:
+                          revision = 1
+                          key = f'{serie}|{self.hour}'
+                          if any(r['ID_REGISTRO'] == key for r in self.history):
+                              action = 'YA_REGISTRADO'
+                      if action != 'YA_REGISTRADO':
+                          row = dict.fromkeys(HISTORY_FIELDS, '')
+                          row.update(meta, ID_REGISTRO=key, TASA=fmt(rate), FECHA_VIGENCIA=effective,
+                                     FECHA_CAPTURA_LOCAL=self.local[:10], CAPTURA_UTC=self.utc,
+                                     CAPTURA_LOCAL=self.local, HORA_UTC=self.hour,
+                                     ESTADO_VALIDACION=quality, REVISION=str(revision),
+                                     RUN_ID=self.run_id, RUN_ATTEMPT=self.attempt, VERSION=VERSION)
+                          row.update(stats)
+                          self.history.append(row)
+                          action = 'INSERTADO'
+                      print(serie, '| TASA:', fmt(rate), '|', quality, '|', action)
+                  key = (self.run_id, self.attempt, serie)
+                  if key not in self.control_keys:
+                      row = dict.fromkeys(CONTROL_FIELDS, '')
+                      row.update(RUN_ID=self.run_id, RUN_ATTEMPT=self.attempt, CAPTURA_UTC=self.utc,
+                                 CAPTURA_LOCAL=self.local, MODO=self.mode, SERIE=serie,
+                                 FUENTE=meta['FUENTE'], ESTADO=status, ACCION_HISTORICO=action,
+                                 TASA=fmt(rate) if rate is not None else '', FECHA_VIGENCIA=effective,
+                                 OFERTAS_RECIBIDAS=stats.get('OFERTAS_RECIBIDAS', ''),
+                                 OFERTAS_ELEGIBLES=stats.get('OFERTAS_ELEGIBLES', ''),
+                                 DETALLE=safe_detail(error), VERSION=VERSION)
+                      self.control.append(row)
+                      self.control_keys.add(key)
+
+              def save(self):
+                  if len(self.history) != self.history_initial or not HISTORY.exists():
+                      write_csv(HISTORY, HISTORY_FIELDS, self.history)
+                  if len(self.control) != self.control_initial or not CONTROL.exists():
+                      write_csv(CONTROL, CONTROL_FIELDS, self.control)
+                  print('NUEVAS TASAS:', len(self.history) - self.history_initial)
+                  print('TASAS VALIDAS:', self.valid, '| FALLIDAS:', self.failed)
+
+
+          def error_text(exc):
+              return type(exc).__name__ + ': ' + str(exc)
+
+
+          def capture_official(c):
+              compra_meta, venta_meta, usd_meta, eur_meta = official_meta()
+              try:
+                  compra, venta, fecha = get_bcrd()
+              except Exception as exc:
+                  for meta in (compra_meta, venta_meta):
+                      c.record(meta, error=error_text(exc))
+              else:
+                  c.record(compra_meta, compra, fecha, 'VALIDADO_DIRECTO')
+                  c.record(venta_meta, venta, fecha, 'VALIDADO_DIRECTO')
+              a = b = None
+              a_error = b_error = ''
+              try:
+                  a = get_json('https://ve.dolarapi.com/v1/dolares/oficial')
+              except Exception as exc:
+                  a_error = error_text(exc)
+              try:
+                  b = get_json('https://bcv.today/api/v1/rate.json')
+              except Exception as exc:
+                  b_error = error_text(exc)
+              try:
+                  if a_error or b_error:
+                      raise RuntimeError(f'DOLARAPI: {a_error or "OK"}; BCV TODAY: {b_error or "OK"}')
+                  usd, fecha = get_bcv_usd(a, b)
+              except Exception as exc:
+                  c.record(usd_meta, error=error_text(exc))
+              else:
+                  c.record(usd_meta, usd, fecha, 'VALIDADO_CRUZADO')
+              try:
+                  if b_error:
+                      raise RuntimeError(b_error)
+                  eur = positive(b['EUR'])
+                  fecha = effective_date(b['effective_date'])
+              except Exception as exc:
+                  c.record(eur_meta, error=error_text(exc))
+              else:
+                  c.record(eur_meta, eur, fecha, 'FUENTE_UNICA', error='EUR sin validacion independiente')
+
+
+          def capture_binance(c):
+              for fiat, amount, pay_type, aliases in CONFIG:
+                  for side in ('BUY', 'SELL'):
+                      operation = 'COMPRAR_USDT' if side == 'BUY' else 'VENDER_USDT'
+                      for bank in (False, True):
+                          scope = ('POPULAR' if fiat == 'DOP' else 'MERCANTIL') if bank else 'GENERAL'
+                          meta = metadata(f'BINANCE_USDT_{fiat}_{scope}_{side}', 'BINANCE_P2P',
+                                          'USDT', fiat, operation, 'P2P', pay_type if bank else '', amount)
+                          stats = {}
+                          try:
+                              offers = collect_bank(fiat, side, amount, pay_type) if bank else fetch(fiat, side, amount)
+                              eligible, methods, rejected = evaluate(offers, Decimal(amount), aliases if bank else ())
+                              stats = dict(OFERTAS_RECIBIDAS=str(len(offers)), OFERTAS_ELEGIBLES=str(len(eligible)))
+                              print(meta['SERIE'], '|', stats, '| DESCARTES:', json.dumps(rejected))
+                              prices = sorted(eligible, reverse=(side == 'SELL'))[:SAMPLE]
+                              if len(prices) < SAMPLE:
+                                  raise ValueError(f'MUESTRA INSUFICIENTE: {len(prices)}/{SAMPLE}')
+                              rate = median(prices)
+                              stats.update(MUESTRA=str(len(prices)), PRECIO_MIN_MUESTRA=fmt(min(prices)),
+                                           PRECIO_MAX_MUESTRA=fmt(max(prices)))
+                          except Exception as exc:
+                              c.record(meta, error=error_text(exc), stats=stats)
+                          else:
+                              c.record(meta, rate, quality='MUESTRA_VALIDADA', stats=stats)
+
+
+          def main():
+              event = os.environ.get('EVENT_NAME', 'workflow_dispatch')
+              schedule = os.environ.get('EVENT_SCHEDULE', '')
+              if event == 'schedule':
+                  mode = 'OFICIALES' if schedule == '37 22 * * *' else 'BINANCE'
+              else:
+                  mode = os.environ.get('MANUAL_MODE', 'TODAS') or 'TODAS'
+              if mode not in ('TODAS', 'OFICIALES', 'BINANCE'):
+                  raise ValueError('Modo invalido: ' + mode)
+              c = Capture(mode)
+              print('FX_RATE_MONITOR', VERSION, '| MODO:', mode, '| UTC:', c.utc, '| RD/VE:', c.local)
+              if mode in ('TODAS', 'OFICIALES'):
+                  capture_official(c)
+              if mode in ('TODAS', 'BINANCE'):
+                  capture_binance(c)
+              expected = {'TODAS': 12, 'OFICIALES': 4, 'BINANCE': 8}[mode]
+              if len(c.done) != expected or c.valid + c.failed != expected:
+                  raise RuntimeError('Control de integridad de series fallido')
+              c.save()
+              # Permitir guardar datos parciales antes de marcar el workflow fallido.
+              with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as f:
+                  f.write(f'failed={c.failed}\nvalid={c.valid}\nexpected={expected}\n')
+              summary = os.environ.get('GITHUB_STEP_SUMMARY')
+              if summary:
+                  with open(summary, 'a', encoding='utf-8') as f:
+                      f.write(f'## FX_RATE_MONITOR {VERSION}\n\nModo: {mode} | Captura RD/VE: {c.local}\n\n')
+                      f.write(f'- Series obtenidas: {c.valid}/{expected}\n- Series fallidas: {c.failed}\n')
+                      f.write(f'- Nuevas tasas: {len(c.history) - c.history_initial}\n')
+                      f.write('- EUR: fuente unica cuando disponible; no implica validacion cruzada.\n')
+
+
+          if __name__ == '__main__':
+              main()
+          PY
+
+      - name: SAVE HISTORICAL DATA
+        run: |
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add -- data/HISTORICO_TASAS_CAMBIARIAS.csv data/CONTROL_EJECUCIONES.csv
+          if git diff --cached --quiet; then
+            echo 'No hay cambios nuevos.'
+          else
+            git commit -m 'FX_RATE_MONITOR: actualizar historico y control'
+            git push origin HEAD:main
+          fi
+
+      - name: VALIDATE FINAL RESULT
+        env:
+          FAILED: ${{ steps.capture.outputs.failed }}
+          VALID: ${{ steps.capture.outputs.valid }}
+          EXPECTED: ${{ steps.capture.outputs.expected }}
+        run: |
+          echo "Series obtenidas: $VALID / $EXPECTED"
+          if [ "$FAILED" != '0' ]; then
+            echo '::error::Captura parcial o fallida. Revisar CONTROL_EJECUCIONES.csv.'
+            exit 1
+          fi
+          echo 'CAPTURA COMPLETA'
