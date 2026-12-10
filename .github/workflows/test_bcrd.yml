@@ -16,138 +16,144 @@ jobs:
         run: |
           python - <<'PY'
           import json
-          from urllib.request import Request, urlopen
-          from urllib.parse import urlencode
-          from datetime import datetime, timedelta, timezone
-          from zoneinfo import ZoneInfo
+          import urllib.request
+          import http.cookiejar
+
+          from decimal import Decimal
+          from datetime import date
 
           BASE = "https://bancentral.gov.do"
+          PAGE = BASE + "/SectorExterno/HistoricoTasas"
+          API = BASE + "/Home/GetActualExchangeRate"
 
-          def consultar(endpoint, parametros):
-              url = BASE + "/Home/" + endpoint
+          # =====================================
+          # 1. CREAR SESION
+          # =====================================
 
-              request = Request(
-                  url,
-                  data=urlencode(parametros).encode(),
-                  headers={
-                      "Content-Type": "application/x-www-form-urlencoded",
-                      "User-Agent": "Mozilla/5.0",
-                      "X-Requested-With": "XMLHttpRequest",
-                      "Origin": BASE,
-                      "Referer": BASE + "/SectorExterno/HistoricoTasas"
-                  },
-                  method="POST"
+          cookies = http.cookiejar.CookieJar()
+
+          session = urllib.request.build_opener(
+              urllib.request.HTTPCookieProcessor(cookies)
+          )
+
+          headers = {
+              "User-Agent": "FX_RATE_MONITOR/1.0",
+              "Accept": "*/*",
+              "Accept-Language": "es-ES,es;q=0.9"
+          }
+
+          # =====================================
+          # 2. INICIAR SESION BCRD
+          # =====================================
+
+          print("=== INICIANDO SESION BCRD ===")
+
+          request = urllib.request.Request(
+              PAGE,
+              headers=headers,
+              method="GET"
+          )
+
+          with session.open(request, timeout=30) as response:
+              content = response.read()
+
+              print("HTTP:", response.status)
+              print("BYTES:", len(content))
+
+          print("COOKIES RECIBIDAS:", len(cookies))
+
+          # =====================================
+          # 3. CONSULTAR TASA OFICIAL
+          # =====================================
+
+          print("\n=== CONSULTANDO TASA OFICIAL ===")
+
+          post_headers = {
+              **headers,
+              "Content-Type":
+                  "application/x-www-form-urlencoded",
+              "Origin": BASE,
+              "Referer": PAGE,
+              "X-Requested-With": "XMLHttpRequest"
+          }
+
+          request = urllib.request.Request(
+              API,
+              data=b"",
+              headers=post_headers,
+              method="POST"
+          )
+
+          with session.open(request, timeout=30) as response:
+              raw = response.read()
+
+              print("HTTP:", response.status)
+              print("CONTENT TYPE:",
+                    response.headers.get("Content-Type"))
+              print("BYTES:", len(raw))
+
+          # =====================================
+          # 4. VALIDAR RESPUESTA
+          # =====================================
+
+          if not raw.strip():
+              raise RuntimeError(
+                  "BCRD devolvio una respuesta vacia"
               )
 
-              with urlopen(request, timeout=30) as response:
-                  print("HTTP:", response.status)
-                  print("URL:", response.geturl())
-                  raw = response.read().decode("utf-8-sig")
-
-              print("RESPUESTA ORIGINAL:")
-              print(raw[:12000])
-
-              data = json.loads(raw)
-
-              if isinstance(data, str):
-                  data = json.loads(data)
-
-              result = data["result"]
-
-              if isinstance(result, str):
-                  result = json.loads(result)
-
-              return result
-
-          def validar(registro, campos):
-              for campo in campos:
-                  if registro.get(campo) in (None, ""):
-                      raise ValueError("Campo faltante: " + campo)
-
-          errores = []
-
-          print("\n=== BCRD TASA ACTUAL ===")
-
           try:
-              actual = consultar("GetActualExchangeRate", {})
+              payload = json.loads(
+                  raw.decode("utf-8-sig"),
+                  parse_float=Decimal
+              )
+          except (ValueError, UnicodeError):
+              raise RuntimeError(
+                  "La respuesta BCRD no contiene JSON valido"
+              ) from None
 
-              validar(actual, [
-                  "date",
-                  "actualPurchaseValueFormatted",
-                  "actualSellingValueFormatted"
-              ])
-
-              print("FECHA:", actual["date"])
-              print("MONEDA: DOP/USD")
-              print("COMPRA:", actual["actualPurchaseValueFormatted"])
-              print("VENTA:", actual["actualSellingValueFormatted"])
-              print("ESTADO: OK")
-
-          except Exception as e:
-              errores.append("TASA ACTUAL: " + str(e))
-              print("ERROR:", e)
-
-          print("\n=== BCRD HISTORICO DIARIO ===")
-
-          try:
-              hoy = datetime.now(
-                  ZoneInfo("America/Santo_Domingo")
-              ).replace(hour=0, minute=0, second=0, microsecond=0)
-
-              inicio = hoy - timedelta(days=6)
-
-              def iso(fecha):
-                  return fecha.astimezone(timezone.utc).isoformat(
-                      timespec="milliseconds"
-                  ).replace("+00:00", "Z")
-
-              parametros = {
-                  "fromDate": iso(inicio),
-                  "toDate": iso(hoy),
-                  "purchaseColumnOrder": "",
-                  "sellingColumnOrder": "",
-                  "dateColumnOrder": "",
-                  "isForReporting": "true"
-              }
-
-              historico = consultar(
-                  "GetHistoricalExchangeRates",
-                  parametros
+          if payload.get("success") is not True:
+              raise RuntimeError(
+                  "BCRD no confirmo una consulta exitosa"
               )
 
-              items = historico["items"]
+          result = payload["result"]
 
-              if not items:
-                  raise ValueError("Historico sin registros")
+          compra = Decimal(
+              str(result["actualPurchaseValue"])
+          )
 
-              print("TOTAL REGISTROS:", len(items))
-              print("FECHA | COMPRA | VENTA")
+          venta = Decimal(
+              str(result["actualSellingValue"])
+          )
 
-              for item in items:
-                  validar(item, [
-                      "date",
-                      "purchaseValueFormatted",
-                      "sellingValueFormatted"
-                  ])
+          fecha = date.fromisoformat(
+              result["date"][:10]
+          )
 
-                  print(
-                      item["date"], "|",
-                      item["purchaseValueFormatted"], "|",
-                      item["sellingValueFormatted"]
-                  )
+          if not compra.is_finite() or not venta.is_finite():
+              raise RuntimeError("Tasas no validas")
 
-              print("ESTADO: OK")
+          if compra <= 0 or venta <= 0:
+              raise RuntimeError("Tasas no positivas")
 
-          except Exception as e:
-              errores.append("HISTORICO: " + str(e))
-              print("ERROR:", e)
+          if venta < compra:
+              raise RuntimeError("Venta inferior a compra")
 
-          print("\n=== RESULTADO FINAL ===")
+          promedio = (compra + venta) / Decimal("2")
 
-          if errores:
-              for error in errores:
-                  print(error)
-              raise SystemExit(1)
+          # =====================================
+          # 5. RESULTADO FINAL
+          # =====================================
 
-          print("BCRD DATA EXTRACTION: OK")
+          print("\n===================================")
+          print("BCRD - TASAS OFICIALES USD/DOP")
+          print("===================================")
+          print("FECHA:", fecha.isoformat())
+          print("COMPRA:", f"{compra:.4f}")
+          print("VENTA:", f"{venta:.4f}")
+          print("PROMEDIO:", f"{promedio:.5f}")
+          print("FUENTE: BCRD")
+          print("ESTADO: OK")
+          print("===================================")
+
           PY
