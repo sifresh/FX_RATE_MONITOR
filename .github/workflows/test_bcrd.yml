@@ -12,74 +12,142 @@ jobs:
     timeout-minutes: 5
 
     steps:
-      - name: DOWNLOAD BCRD JAVASCRIPT
-        run: |
-          curl --fail --location \
-            --max-time 30 \
-            --silent --show-error \
-            --output exchangeRateSite.js \
-            --write-out "HTTP: %{http_code}\n" \
-            "https://bancentral.gov.do/bc_wp_template/js/exchangeRateSite.js?v=45"
-
-      - name: EXTRACT BCRD SERVICE CONFIGURATION
+      - name: EXTRACT BCRD EXCHANGE RATES
         run: |
           python - <<'PY'
-          import re
-          from pathlib import Path
+          import json
+          from urllib.request import Request, urlopen
+          from urllib.parse import urlencode
+          from datetime import datetime, timedelta, timezone
+          from zoneinfo import ZoneInfo
 
-          js = Path("exchangeRateSite.js").read_text(
-              encoding="utf-8-sig",
-              errors="replace"
-          )
+          BASE = "https://bancentral.gov.do"
 
-          lines = js.splitlines()
+          def consultar(endpoint, parametros):
+              url = BASE + "/Home/" + endpoint
 
-          print("=== SERVICE SETTINGS ===")
+              request = Request(
+                  url,
+                  data=urlencode(parametros).encode(),
+                  headers={
+                      "Content-Type": "application/x-www-form-urlencoded",
+                      "User-Agent": "Mozilla/5.0",
+                      "X-Requested-With": "XMLHttpRequest",
+                      "Origin": BASE,
+                      "Referer": BASE + "/SectorExterno/HistoricoTasas"
+                  },
+                  method="POST"
+              )
 
-          for i, line in enumerate(lines):
-              if re.search(
-                  r"serviceSettings\s*=",
-                  line,
-                  re.I
-              ):
-                  print("\n" + "=" * 65)
+              with urlopen(request, timeout=30) as response:
+                  print("HTTP:", response.status)
+                  print("URL:", response.geturl())
+                  raw = response.read().decode("utf-8-sig")
 
-                  start = max(0, i - 12)
-                  end = min(len(lines), i + 45)
+              print("RESPUESTA ORIGINAL:")
+              print(raw[:12000])
 
-                  for n in range(start, end):
-                      print(f"{n+1}: {lines[n]}")
+              data = json.loads(raw)
 
-          print("\n=== URL REFERENCES ===")
+              if isinstance(data, str):
+                  data = json.loads(data)
 
-          for i, line in enumerate(lines):
-              if re.search(
-                  r"""["']?url["']?\s*:|https?://|baseUrl|serviceUrl|GetActualExchangeRate""",
-                  line,
-                  re.I
-              ):
-                  print(f"{i+1}: {line.strip()}")
+              result = data["result"]
 
-          print("\n=== PRIORITY FUNCTIONS ===")
+              if isinstance(result, str):
+                  result = json.loads(result)
 
-          functions = [
-              "getActualExchangeRate",
-              "getDailyInformation",
-              "getYears"
-          ]
+              return result
 
-          for name in functions:
-              print(f"\n--- {name} ---")
+          def validar(registro, campos):
+              for campo in campos:
+                  if registro.get(campo) in (None, ""):
+                      raise ValueError("Campo faltante: " + campo)
 
-              for i, line in enumerate(lines):
-                  if re.search(
-                      r"function\s+" + name + r"\s*\(",
-                      line
-                  ):
-                      end = min(len(lines), i + 80)
+          errores = []
 
-                      for n in range(i, end):
-                          print(f"{n+1}: {lines[n]}")
+          print("\n=== BCRD TASA ACTUAL ===")
 
-          print("\nDIAGNOSTICO COMPLETADO")
+          try:
+              actual = consultar("GetActualExchangeRate", {})
+
+              validar(actual, [
+                  "date",
+                  "actualPurchaseValueFormatted",
+                  "actualSellingValueFormatted"
+              ])
+
+              print("FECHA:", actual["date"])
+              print("MONEDA: DOP/USD")
+              print("COMPRA:", actual["actualPurchaseValueFormatted"])
+              print("VENTA:", actual["actualSellingValueFormatted"])
+              print("ESTADO: OK")
+
+          except Exception as e:
+              errores.append("TASA ACTUAL: " + str(e))
+              print("ERROR:", e)
+
+          print("\n=== BCRD HISTORICO DIARIO ===")
+
+          try:
+              hoy = datetime.now(
+                  ZoneInfo("America/Santo_Domingo")
+              ).replace(hour=0, minute=0, second=0, microsecond=0)
+
+              inicio = hoy - timedelta(days=6)
+
+              def iso(fecha):
+                  return fecha.astimezone(timezone.utc).isoformat(
+                      timespec="milliseconds"
+                  ).replace("+00:00", "Z")
+
+              parametros = {
+                  "fromDate": iso(inicio),
+                  "toDate": iso(hoy),
+                  "purchaseColumnOrder": "",
+                  "sellingColumnOrder": "",
+                  "dateColumnOrder": "",
+                  "isForReporting": "true"
+              }
+
+              historico = consultar(
+                  "GetHistoricalExchangeRates",
+                  parametros
+              )
+
+              items = historico["items"]
+
+              if not items:
+                  raise ValueError("Historico sin registros")
+
+              print("TOTAL REGISTROS:", len(items))
+              print("FECHA | COMPRA | VENTA")
+
+              for item in items:
+                  validar(item, [
+                      "date",
+                      "purchaseValueFormatted",
+                      "sellingValueFormatted"
+                  ])
+
+                  print(
+                      item["date"], "|",
+                      item["purchaseValueFormatted"], "|",
+                      item["sellingValueFormatted"]
+                  )
+
+              print("ESTADO: OK")
+
+          except Exception as e:
+              errores.append("HISTORICO: " + str(e))
+              print("ERROR:", e)
+
+          print("\n=== RESULTADO FINAL ===")
+
+          if errores:
+              for error in errores:
+                  print(error)
+              raise SystemExit(1)
+
+          print("BCRD DATA EXTRACTION: OK")
           PY
