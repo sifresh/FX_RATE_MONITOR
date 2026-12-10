@@ -1,0 +1,129 @@
+name: TEST_BINANCE_P2P
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test-binance:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+
+    steps:
+      - name: EXTRACT BINANCE P2P RATES
+        run: |
+          python - <<'PY'
+          import json
+          import unicodedata
+          from decimal import Decimal
+          from statistics import median
+          from urllib.request import Request, urlopen
+          from datetime import datetime, timezone
+
+          URL = 'https://p2p.binance.com/bapi/c2c/v2/friendly/c2c/adv/search'
+          CONFIG = [('DOP', 5000, 'popular'), ('VES', 100000, 'mercantil')]
+          SAMPLE = 5
+          MIN_ORDERS = 100
+          MIN_RATE = Decimal('0.95')
+
+          def number(value):
+              result = Decimal(str(value))
+              if not result.is_finite():
+                  raise ValueError('Non-finite number')
+              return result
+
+          def normalize(value):
+              return ''.join(c for c in unicodedata.normalize('NFKD', str(value).lower())
+                             if not unicodedata.combining(c))
+
+          def fetch(fiat, side, amount):
+              payload = {
+                  'asset': 'USDT', 'fiat': fiat, 'tradeType': side,
+                  'page': 1, 'rows': 20, 'payTypes': [],
+                  'transAmount': str(amount)
+              }
+              request = Request(URL, data=json.dumps(payload).encode(),
+                                headers={'Content-Type': 'application/json',
+                                         'Accept': 'application/json'}, method='POST')
+              with urlopen(request, timeout=25) as response:
+                  print('HTTP:', response.status)
+                  data = json.load(response)
+              if data.get('success') is False or str(data.get('code', '000000')) != '000000':
+                  raise RuntimeError('API code: ' + str(data.get('code')))
+              if not isinstance(data.get('data'), list):
+                  raise RuntimeError('API response has no offer list')
+              return data['data']
+
+          def evaluate(offers, amount):
+              eligible, methods, seen = [], set(), set()
+              for item in offers:
+                  try:
+                      adv = item['adv']
+                      merchant = item['advertiser']
+                      names = [str(m.get(k) or '') for m in adv.get('tradeMethods', [])
+                               for k in ('tradeMethodName', 'tradeMethodShortName', 'identifier')]
+                      methods.update(n for n in names if n)
+                      price = number(adv['price'])
+                      low = number(adv['minSingleTransAmount'])
+                      high = number(adv['maxSingleTransAmount'])
+                      if adv.get('dynamicMaxSingleTransAmount') is not None:
+                          high = min(high, number(adv['dynamicMaxSingleTransAmount']))
+                      rate = number(merchant['monthFinishRate'])
+                      if rate > 1:
+                          rate /= 100
+                      if not (price > 0 and low <= amount <= high and MIN_RATE <= rate <= 1):
+                          continue
+                      if number(merchant['monthOrderCount']) < MIN_ORDERS:
+                          continue
+                      if adv.get('surplusAmount') is not None:
+                          if number(adv['surplusAmount']) * price < amount:
+                              continue
+                      ad_id = adv['advNo']
+                      if ad_id in seen:
+                          continue
+                      seen.add(ad_id)
+                      eligible.append((price, normalize(' '.join(names))))
+                  except (KeyError, ValueError, ArithmeticError, TypeError):
+                      continue
+              return eligible, methods
+
+          def report(label, offers, side):
+              prices = sorted((p for p, _ in offers), reverse=(side == 'SELL'))[:SAMPLE]
+              print(label, '| ELIGIBLES:', len(offers))
+              if len(prices) < SAMPLE:
+                  print('ESTADO: MUESTRA INSUFICIENTE; SIN TASA')
+                  return False
+              print('PRECIOS:', ', '.join(format(p, 'f') for p in prices))
+              print('MEDIANA:', format(median(prices), 'f'))
+              print('ESTADO: OK')
+              return True
+
+          general_ok = 0
+          bank_ok = 0
+          print('FECHA CAPTURA UTC:', datetime.now(timezone.utc).isoformat())
+          for fiat, amount, bank in CONFIG:
+              for side in ('BUY', 'SELL'):
+                  operation = 'COMPRAR USDT' if side == 'BUY' else 'VENDER USDT'
+                  print('\n=== USDT/' + fiat + ' | ' + operation + ' ===')
+                  print('MONTO FIAT:', amount)
+                  try:
+                      offers = fetch(fiat, side, amount)
+                      print('OFERTAS RECIBIDAS:', len(offers))
+                      eligible, methods = evaluate(offers, Decimal(amount))
+                      print('METODOS DETECTADOS:', ' | '.join(sorted(methods)))
+                      general_ok += report('MERCADO GENERAL', eligible, side)
+                      bank_offers = [(p, n) for p, n in eligible if bank in n]
+                      bank_ok += report('BANCO ' + bank.upper(), bank_offers, side)
+                  except Exception as exc:
+                      print('ERROR:', type(exc).__name__, str(exc))
+
+          print('\n=== RESULTADO FINAL ===')
+          print('TASAS GENERALES VALIDAS:', general_ok, '/ 4')
+          print('TASAS BANCARIAS VALIDAS:', bank_ok, '/ 4')
+          if general_ok != 4:
+              raise SystemExit('PRUEBA GENERAL INCOMPLETA')
+          if bank_ok != 4:
+              print('::warning::Muestra bancaria incompleta; revisar metodos y ampliar busqueda')
+          PY
