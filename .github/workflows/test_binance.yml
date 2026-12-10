@@ -9,7 +9,7 @@ permissions:
 jobs:
   test-binance:
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 7
 
     steps:
       - name: EXTRACT BINANCE P2P RATES
@@ -20,13 +20,17 @@ jobs:
           from decimal import Decimal
           from statistics import median
           from urllib.request import Request, urlopen
-          from datetime import datetime, timezone
+          from datetime import datetime, timezone, timedelta
 
           URL = 'https://p2p.binance.com/bapi/c2c/v2/friendly/c2c/adv/search'
-          CONFIG = [('DOP', 5000, 'popular'), ('VES', 100000, 'mercantil')]
+          CONFIG = [('DOP', 5000, 'BancoPopular', ('Banco Popular', 'BancoPopular')),
+                    ('VES', 100000, 'Mercantil', ('Mercantil', 'Banco Mercantil'))]
+          ROWS = 20
+          MAX_BANK_PAGES = 3
           SAMPLE = 5
           MIN_ORDERS = 100
           MIN_RATE = Decimal('0.95')
+
 
           def number(value):
               result = Decimal(str(value))
@@ -34,21 +38,22 @@ jobs:
                   raise ValueError('Non-finite number')
               return result
 
+
           def normalize(value):
               return ''.join(c for c in unicodedata.normalize('NFKD', str(value).lower())
-                             if not unicodedata.combining(c))
+                             if c.isalnum() and not unicodedata.combining(c))
 
-          def fetch(fiat, side, amount):
-              payload = {
-                  'asset': 'USDT', 'fiat': fiat, 'tradeType': side,
-                  'page': 1, 'rows': 20, 'payTypes': [],
-                  'transAmount': str(amount)
-              }
+
+          def fetch(fiat, side, amount, page=1, pay_types=()):
+              payload = {'asset': 'USDT', 'fiat': fiat, 'tradeType': side,
+                         'page': page, 'rows': ROWS, 'payTypes': list(pay_types),
+                         'transAmount': str(amount)}
               request = Request(URL, data=json.dumps(payload).encode(),
                                 headers={'Content-Type': 'application/json',
                                          'Accept': 'application/json'}, method='POST')
-              with urlopen(request, timeout=25) as response:
-                  print('HTTP:', response.status)
+              with urlopen(request, timeout=15) as response:
+                  print('HTTP:', response.status, '| PAGINA:', page,
+                        '| FILTRO:', ','.join(pay_types) or 'GENERAL')
                   data = json.load(response)
               if data.get('success') is False or str(data.get('code', '000000')) != '000000':
                   raise RuntimeError('API code: ' + str(data.get('code')))
@@ -56,42 +61,78 @@ jobs:
                   raise RuntimeError('API response has no offer list')
               return data['data']
 
-          def evaluate(offers, amount):
+
+          def method_names(adv):
+              return {str(m[k]) for m in (adv.get('tradeMethods') or [])
+                      for k in ('tradeMethodName', 'tradeMethodShortName', 'identifier')
+                      if m.get(k)}
+
+
+          def evaluate(offers, amount, aliases=()):
               eligible, methods, seen = [], set(), set()
+              target = {normalize(x) for x in aliases}
+              rejected = dict(BANCO=0, PRECIO_LIMITES=0, REPUTACION=0,
+                              LIQUIDEZ=0, DUPLICADO=0, DATOS_INVALIDOS=0)
               for item in offers:
                   try:
-                      adv = item['adv']
-                      merchant = item['advertiser']
-                      names = [str(m.get(k) or '') for m in adv.get('tradeMethods', [])
-                               for k in ('tradeMethodName', 'tradeMethodShortName', 'identifier')]
-                      methods.update(n for n in names if n)
+                      adv, merchant = item['adv'], item['advertiser']
+                      names = method_names(adv)
+                      methods.update(names)
+                      if target and not target.intersection(normalize(n) for n in names):
+                          rejected['BANCO'] += 1
+                          continue
                       price = number(adv['price'])
                       low = number(adv['minSingleTransAmount'])
                       high = number(adv['maxSingleTransAmount'])
                       if adv.get('dynamicMaxSingleTransAmount') is not None:
                           high = min(high, number(adv['dynamicMaxSingleTransAmount']))
+                      if not (price > 0 and low <= amount <= high):
+                          rejected['PRECIO_LIMITES'] += 1
+                          continue
                       rate = number(merchant['monthFinishRate'])
                       if rate > 1:
                           rate /= 100
-                      if not (price > 0 and low <= amount <= high and MIN_RATE <= rate <= 1):
+                      if not (MIN_RATE <= rate <= 1 and number(merchant['monthOrderCount']) >= MIN_ORDERS):
+                          rejected['REPUTACION'] += 1
                           continue
-                      if number(merchant['monthOrderCount']) < MIN_ORDERS:
+                      if adv.get('surplusAmount') is not None and number(adv['surplusAmount']) * price < amount:
+                          rejected['LIQUIDEZ'] += 1
                           continue
-                      if adv.get('surplusAmount') is not None:
-                          if number(adv['surplusAmount']) * price < amount:
-                              continue
-                      ad_id = adv['advNo']
+                      ad_id = str(adv['advNo'] or '')
+                      if not ad_id:
+                          raise ValueError('Missing ad ID')
                       if ad_id in seen:
+                          rejected['DUPLICADO'] += 1
                           continue
                       seen.add(ad_id)
-                      eligible.append((price, normalize(' '.join(names))))
-                  except (KeyError, ValueError, ArithmeticError, TypeError):
-                      continue
-              return eligible, methods
+                      eligible.append(price)
+                  except (KeyError, ValueError, ArithmeticError, TypeError, AttributeError):
+                      rejected['DATOS_INVALIDOS'] += 1
+              return eligible, methods, rejected
 
-          def report(label, offers, side):
-              prices = sorted((p for p, _ in offers), reverse=(side == 'SELL'))[:SAMPLE]
-              print(label, '| ELIGIBLES:', len(offers))
+
+          def collect_bank(fiat, side, amount, pay_type):
+              offers, seen = [], set()
+              for page in range(1, MAX_BANK_PAGES + 1):
+                  batch = fetch(fiat, side, amount, page, (pay_type,))
+                  print('OFERTAS PAGINA:', len(batch))
+                  offers.extend(batch)
+                  ids = {str(item.get('adv', {}).get('advNo')) for item in batch
+                         if isinstance(item, dict) and isinstance(item.get('adv'), dict)
+                         and item['adv'].get('advNo')}
+                  new_ids = ids - seen
+                  seen.update(ids)
+                  if len(batch) < ROWS or not new_ids:
+                      break
+              return offers
+
+
+          def report(label, offers, amount, side, aliases=()):
+              eligible, methods, rejected = evaluate(offers, Decimal(amount), aliases)
+              print(label, '| RECIBIDAS:', len(offers), '| ELIGIBLES UNICAS:', len(eligible))
+              print('METODOS DETECTADOS:', ' | '.join(sorted(methods)) or 'NINGUNO')
+              print('DESCARTES:', json.dumps(rejected, ensure_ascii=False))
+              prices = sorted(eligible, reverse=(side == 'SELL'))[:SAMPLE]
               if len(prices) < SAMPLE:
                   print('ESTADO: MUESTRA INSUFICIENTE; SIN TASA')
                   return False
@@ -100,30 +141,38 @@ jobs:
               print('ESTADO: OK')
               return True
 
-          general_ok = 0
-          bank_ok = 0
-          print('FECHA CAPTURA UTC:', datetime.now(timezone.utc).isoformat())
-          for fiat, amount, bank in CONFIG:
-              for side in ('BUY', 'SELL'):
-                  operation = 'COMPRAR USDT' if side == 'BUY' else 'VENDER USDT'
-                  print('\n=== USDT/' + fiat + ' | ' + operation + ' ===')
-                  print('MONTO FIAT:', amount)
-                  try:
-                      offers = fetch(fiat, side, amount)
-                      print('OFERTAS RECIBIDAS:', len(offers))
-                      eligible, methods = evaluate(offers, Decimal(amount))
-                      print('METODOS DETECTADOS:', ' | '.join(sorted(methods)))
-                      general_ok += report('MERCADO GENERAL', eligible, side)
-                      bank_offers = [(p, n) for p, n in eligible if bank in n]
-                      bank_ok += report('BANCO ' + bank.upper(), bank_offers, side)
-                  except Exception as exc:
-                      print('ERROR:', type(exc).__name__, str(exc))
 
-          print('\n=== RESULTADO FINAL ===')
-          print('TASAS GENERALES VALIDAS:', general_ok, '/ 4')
-          print('TASAS BANCARIAS VALIDAS:', bank_ok, '/ 4')
-          if general_ok != 4:
-              raise SystemExit('PRUEBA GENERAL INCOMPLETA')
-          if bank_ok != 4:
-              print('::warning::Muestra bancaria incompleta; revisar metodos y ampliar busqueda')
+          def main():
+              general_ok = bank_ok = 0
+              now = datetime.now(timezone.utc)
+              print('VERSION: 2.0')
+              print('FECHA CAPTURA UTC:', now.isoformat())
+              print('FECHA CAPTURA RD/VE:', now.astimezone(timezone(timedelta(hours=-4))).isoformat())
+              for fiat, amount, pay_type, aliases in CONFIG:
+                  for side in ('BUY', 'SELL'):
+                      operation = 'COMPRAR USDT' if side == 'BUY' else 'VENDER USDT'
+                      print('\n=== USDT/' + fiat + ' | ' + operation + ' ===')
+                      print('MONTO FIAT:', amount)
+                      try:
+                          offers = fetch(fiat, side, amount)
+                          general_ok += report('MERCADO GENERAL', offers, amount, side)
+                      except Exception as exc:
+                          print('ERROR GENERAL:', type(exc).__name__, str(exc))
+                      try:
+                          print('--- CONSULTA BANCARIA DIRECTA:', pay_type, '---')
+                          offers = collect_bank(fiat, side, amount, pay_type)
+                          bank_ok += report('BANCO ' + pay_type, offers, amount, side, aliases)
+                      except Exception as exc:
+                          print('ERROR BANCO:', type(exc).__name__, str(exc))
+              print('\n=== RESULTADO FINAL ===')
+              print('TASAS GENERALES VALIDAS:', general_ok, '/ 4')
+              print('TASAS BANCARIAS VALIDAS:', bank_ok, '/ 4')
+              if bank_ok != 4:
+                  print('::warning::Muestra bancaria incompleta; revisar diagnostico de filtros')
+              if general_ok != 4:
+                  raise SystemExit('PRUEBA GENERAL INCOMPLETA')
+
+
+          if __name__ == '__main__':
+              main()
           PY
