@@ -21,9 +21,7 @@ jobs:
             --write-out "HTTP: %{http_code}\n" \
             "https://bancentral.gov.do/bc_wp_template/js/exchangeRateSite.js?v=45"
 
-          wc -c exchangeRateSite.js
-
-      - name: DISCOVER BCRD ENDPOINTS
+      - name: EXTRACT BCRD SERVICE CONFIGURATION
         run: |
           python - <<'PY'
           import re
@@ -34,48 +32,54 @@ jobs:
               errors="replace"
           )
 
-          print("=== JAVASCRIPT SIZE ===")
-          print(len(js))
+          lines = js.splitlines()
 
-          print("\n=== AJAX AND API REFERENCES ===")
+          print("=== SERVICE SETTINGS ===")
 
-          pattern = (
-              r"\bajax\b|fetch\s*\(|"
-              r"\burl\s*:|"
-              r"\.getJSON\s*\(|"
-              r"\.get\s*\(|\.post\s*\(|"
-              r"XMLHttpRequest|"
-              r"/api/|"
-              r"\.asmx|\.ashx"
-          )
+          for i, line in enumerate(lines):
+              if re.search(
+                  r"serviceSettings\s*=",
+                  line,
+                  re.I
+              ):
+                  print("\n" + "=" * 65)
 
-          matches = list(
-              re.finditer(pattern, js, re.I)
-          )
+                  start = max(0, i - 12)
+                  end = min(len(lines), i + 45)
 
-          print("TOTAL MATCHES:", len(matches))
+                  for n in range(start, end):
+                      print(f"{n+1}: {lines[n]}")
 
-          for i, match in enumerate(matches[:60], 1):
-              start = max(0, match.start() - 180)
-              end = min(len(js), match.end() + 350)
+          print("\n=== URL REFERENCES ===")
 
-              print(f"\n--- MATCH {i} ---")
-              print(js[start:end])
+          for i, line in enumerate(lines):
+              if re.search(
+                  r"""["']?url["']?\s*:|https?://|baseUrl|serviceUrl|GetActualExchangeRate""",
+                  line,
+                  re.I
+              ):
+                  print(f"{i+1}: {line.strip()}")
 
-          print("\n=== FUNCTION NAMES ===")
+          print("\n=== PRIORITY FUNCTIONS ===")
 
-          for name in re.findall(
-              r"function\s+([\w$]+)\s*\(",
-              js
-          ):
-              print(name)
+          functions = [
+              "getActualExchangeRate",
+              "getDailyInformation",
+              "getYears"
+          ]
 
-          print("\n=== COMPLETE JAVASCRIPT ===")
+          for name in functions:
+              print(f"\n--- {name} ---")
 
-          if len(js) <= 40000:
-              print(js)
-          else:
-              print("Archivo extenso. Revisar referencias anteriores.")
+              for i, line in enumerate(lines):
+                  if re.search(
+                      r"function\s+" + name + r"\s*\(",
+                      line
+                  ):
+                      end = min(len(lines), i + 80)
+
+                      for n in range(i, end):
+                          print(f"{n+1}: {lines[n]}")
 
           print("\nDIAGNOSTICO COMPLETADO")
           PY
