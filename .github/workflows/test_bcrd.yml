@@ -12,74 +12,70 @@ jobs:
     timeout-minutes: 5
 
     steps:
-      - name: DOWNLOAD BCRD
+      - name: DOWNLOAD BCRD JAVASCRIPT
         run: |
-          curl --fail --location --max-time 30 \
+          curl --fail --location \
+            --max-time 30 \
             --silent --show-error \
-            --output bcrd.html \
-            --write-out "HTTP: %{http_code}\nURL: %{url_effective}\nTYPE: %{content_type}\n" \
-            "https://bancentral.gov.do/SectorExterno/HistoricoTasas"
+            --output exchangeRateSite.js \
+            --write-out "HTTP: %{http_code}\n" \
+            "https://bancentral.gov.do/bc_wp_template/js/exchangeRateSite.js?v=45"
 
-          wc -c bcrd.html
+          wc -c exchangeRateSite.js
 
-      - name: INSTALL DEPENDENCIES
-        run: |
-          python -m pip install beautifulsoup4
-
-      - name: ANALYZE BCRD DATA
+      - name: DISCOVER BCRD ENDPOINTS
         run: |
           python - <<'PY'
-          from bs4 import BeautifulSoup
           import re
+          from pathlib import Path
 
-          with open("bcrd.html", encoding="utf-8") as f:
-              soup = BeautifulSoup(f, "html.parser")
+          js = Path("exchangeRateSite.js").read_text(
+              encoding="utf-8-sig",
+              errors="replace"
+          )
 
-          print("=== PAGE TITLE ===")
-          print(soup.title.get_text(strip=True)
-                if soup.title else "SIN TITULO")
+          print("=== JAVASCRIPT SIZE ===")
+          print(len(js))
 
-          print("\n=== TABLES ===")
-          tables = soup.find_all("table")
-          print("TOTAL TABLES:", len(tables))
+          print("\n=== AJAX AND API REFERENCES ===")
 
-          for i, table in enumerate(tables, 1):
-              print(f"\nTABLE {i}")
-              for row in table.find_all("tr")[:5]:
-                  print(row.get_text(" | ", strip=True))
+          pattern = (
+              r"\bajax\b|fetch\s*\(|"
+              r"\burl\s*:|"
+              r"\.getJSON\s*\(|"
+              r"\.get\s*\(|\.post\s*\(|"
+              r"XMLHttpRequest|"
+              r"/api/|"
+              r"\.asmx|\.ashx"
+          )
 
-          print("\n=== DATA LINKS ===")
-          for link in soup.find_all("a", href=True):
-              href = link["href"]
-              label = link.get_text(" ", strip=True)
+          matches = list(
+              re.finditer(pattern, js, re.I)
+          )
 
-              if re.search(
-                  r"tasa|histor|cambio|excel|xlsx|xls|csv|dolar",
-                  href + " " + label,
-                  re.I
-              ):
-                  print(label, "=>", href)
+          print("TOTAL MATCHES:", len(matches))
 
-          print("\n=== SCRIPTS ===")
-          for script in soup.find_all("script", src=True):
-              print(script["src"])
+          for i, match in enumerate(matches[:60], 1):
+              start = max(0, match.start() - 180)
+              end = min(len(js), match.end() + 350)
 
-          print("\n=== FORMS ===")
-          for form in soup.find_all("form"):
-              print("ACTION:", form.get("action"))
-              print("METHOD:", form.get("method"))
+              print(f"\n--- MATCH {i} ---")
+              print(js[start:end])
 
-          print("\n=== INLINE DATA REFERENCES ===")
-          for script in soup.find_all("script"):
-              content = script.get_text()
-              for match in re.finditer(
-                  r"ajax|fetch\(|HistoricoTasas|\.asmx|\.ashx|/api/",
-                  content,
-                  re.I
-              ):
-                  start = max(0, match.start() - 80)
-                  end = match.end() + 120
-                  print(content[start:end])
+          print("\n=== FUNCTION NAMES ===")
+
+          for name in re.findall(
+              r"function\s+([\w$]+)\s*\(",
+              js
+          ):
+              print(name)
+
+          print("\n=== COMPLETE JAVASCRIPT ===")
+
+          if len(js) <= 40000:
+              print(js)
+          else:
+              print("Archivo extenso. Revisar referencias anteriores.")
 
           print("\nDIAGNOSTICO COMPLETADO")
           PY
